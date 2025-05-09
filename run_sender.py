@@ -1,47 +1,77 @@
+import argparse, socket, csv, os, time
+from collections import deque
+
 import torch
-from .mask import prng_mask
+import torch.nn.functional as F
 
-class SparseDenseLayer(torch.nn.Module):
-    """Dense linear layer with optional input masking.
+from .comms import send_tensor
+from .node   import SparseDenseLayer
+from .mask   import prng_mask
 
-    * During **training** on the sender side you call `layer(x, seed)` where
-      `seed` is an int you will transmit alongside Δ‑activations. The layer
-      internally generates a Bernoulli mask with keep‑prob `self.keep_p` so
-      both peers can recreate the same sparsified inputs.
-    * On the receiver side you call `layer(x_reconstructed)`, omitting the
-      seed; the already‑masked tensor just flows through.
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+FEATURES = 1024  # width of the synthetic layer we stream
 
-    The layer is permutation‑equivariant: `permute(perm)` applies the same
-    row+col permutation to weights (and bias) so upstream/downstream tensors
-    can be reordered consistently.
-    """
+# ---------------------------------------------------------------------------
+# Helper to emit CSV rows lazily so we can compare baselines later
+# ---------------------------------------------------------------------------
+class CSVLogger:
+    def __init__(self, path):
+        self.file = None
+        self.writer = None
+        if path:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self.file   = open(path, "w", newline="")
+            self.writer = csv.writer(self.file)
+            self.writer.writerow(["step", "raw", "cmp"])
 
-    def __init__(self, in_features: int, out_features: int, *, keep_p: float = 0.1, dtype=torch.float16):
-        super().__init__()
-        self.keep_p = float(keep_p)
-        self.linear = torch.nn.Linear(in_features, out_features, bias=True, dtype=dtype)
-        self._last_mask = None  # cached for debugging/inspection
+    def log(self, step: int, raw: int, cmp_: int):
+        if self.writer:
+            self.writer.writerow([step, raw, cmp_])
+            self.file.flush()
 
-    # ---------------------------------------------------------------------
-    # forward pass
-    # ---------------------------------------------------------------------
-    def forward(self, x: torch.Tensor, seed: int | None = None) -> torch.Tensor:  # noqa: D401,E501
-        """Optionally apply a PRNG mask (if *seed* is given) then dense mat‑mul."""
-        if seed is not None:
-            mask = prng_mask(x.shape, self.keep_p, seed, x.device, x.dtype)
-            self._last_mask = mask
-            x = x * mask
-        return self.linear(x)
+    def close(self):
+        if self.file:
+            self.file.close()
 
-    # ------------------------------------------------------------------
-    # permutation helper
-    # ------------------------------------------------------------------
-    @torch.no_grad()
-    def permute(self, perm: torch.Tensor | list[int]):
-        """Row+col permute the weight matrix (and bias) in‑place."""
-        perm = torch.as_tensor(perm, device=self.linear.weight.device, dtype=torch.long)
-        w = self.linear.weight
-        b = self.linear.bias
-        w.copy_(w[perm][:, perm])
-        if b is not None:
-            b.copy_(b[perm])
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1", help="receiver IP")
+    ap.add_argument("--port", type=int, default=6006)
+    ap.add_argument("--steps", type=int, default=100)
+    ap.add_argument("--csv",   default="logs/baseline.csv")
+    ap.add_argument("--p",     type=float, default=0.10, help="keep probability")
+    args = ap.parse_args()
+
+    sock = socket.create_connection((args.host, args.port))
+    layer = SparseDenseLayer(FEATURES, FEATURES, keep_p=args.p).to(DEVICE)
+
+    csvlog = CSVLogger(args.csv)
+
+    gen = torch.Generator(device=DEVICE)
+
+    for step in range(args.steps):
+        # -------------------------------------------------------------------
+        # 1. synthetic input + mask (deterministic by `step` seed)
+        # -------------------------------------------------------------------
+        gen.manual_seed(step)
+        x = torch.randn(1, FEATURES, generator=gen, device=DEVICE, dtype=torch.float16)
+        m = prng_mask(x.shape, args.p, seed=step, device=DEVICE, dtype=x.dtype)
+        x = x * m
+
+        # 2. forward pass & delta   (here delta = activation for demo)
+        delta = layer(x).detach().cpu()
+
+        # 3. send              ---------------------------------------------
+        raw_len, cmp_len = send_tensor(sock, seed=step, tensor=delta)
+        csvlog.log(step, raw_len, cmp_len)
+
+    csvlog.close()
+    sock.close()
+
+
+if __name__ == "__main__":
+    main()
