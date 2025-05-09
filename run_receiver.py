@@ -22,13 +22,13 @@ def main():
     print('[receiver] connected from', addr)
 
     try:
-    while True:
-        seed, delta = recv_tensor(conn, (256, 1024), torch.float16, device)
-        if seed is None:          # peer has closed the connection
-            print("[receiver] sender finished — shutting down")
-            break
-        y = prev + delta
-        prev = y.detach()
+        while True:
+            seed, delta = recv_tensor(conn, (256, 1024), torch.float16, device)
+            if seed is None:
+                print("[receiver] sender finished — shutting down")
+                break
+            y = prev + delta
+            prev = y.detach()
     except Exception as e:
         print('[receiver] closing:', e)
     finally:
