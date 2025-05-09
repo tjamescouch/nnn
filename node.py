@@ -42,12 +42,12 @@ class SparseDenseLayer(torch.nn.Module):
     @torch.no_grad()
     def permute(self, perm: torch.Tensor) -> None:
         """
-        Re-orders both rows and columns of the weight matrix **in-place**
-        according to `perm`.  Works whether `perm` arrives as uint32,
-        int64, on CPU or GPU.
+        Re-order only the **rows** (output neurons) of the weight matrix.
+        Columns are left intact because, for the first layer, they correspond
+        to image pixels (784) not hidden neurons.
         """
-        perm = perm.to(dtype=torch.long, device=self.linear.weight.device)
         w    = self.linear.weight
-        tmp  = w[perm][:, perm].clone()
+        perm = perm.to(dtype=torch.long, device=w.device)
+        tmp  = w[perm].clone()      # rows-only
         w.copy_(tmp)
 

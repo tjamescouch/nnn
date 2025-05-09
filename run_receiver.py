@@ -59,10 +59,10 @@ def process_stream(conn: socket.socket,
             print("[receiver] warning: unknown packet kind", kind)
             continue
 
-        # apply delta
-        if prev is None:
-            prev = torch.zeros_like(delta, device=DEVICE)
-        prev.add_(delta)   # prev = prev + delta  (in-place to save alloc)
+        # apply delta -----------------------------------------------------------------
+        if prev is None or prev.shape != delta.shape:        # ← ADD this check
+            prev = torch.zeros_like(delta, device=DEVICE)   #   re-align buffer
+        prev.add_(delta)
 
 # ---------------------------------------------------------------------------
 
