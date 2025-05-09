@@ -40,10 +40,14 @@ class SparseDenseLayer(torch.nn.Module):
     # Permutation helper (for neuron re‑ordering experiments)
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def permute(self, perm: torch.Tensor | list):
-        """In‑place row+column permutation of the weight matrix."""
-        if isinstance(perm, list):
-            perm = torch.tensor(perm, dtype=torch.long, device=self.linear.weight.device)
-        w = self.linear.weight
-        w.copy_(w[perm][:, perm])
-        # No bias, but if you add one later you’d need to permute it here.
+    def permute(self, perm: torch.Tensor) -> None:
+        """
+        Re-orders both rows and columns of the weight matrix **in-place**
+        according to `perm`.  Works whether `perm` arrives as uint32,
+        int64, on CPU or GPU.
+        """
+        perm = perm.to(dtype=torch.long, device=self.linear.weight.device)
+        w    = self.linear.weight
+        tmp  = w[perm][:, perm].clone()
+        w.copy_(tmp)
+

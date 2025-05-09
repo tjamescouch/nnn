@@ -45,9 +45,10 @@ def main() -> None:
                 break
 
             if kind == b'P':                         # permutation packet
-                layer.permute(tensor.to(DEVICE))
-                if prev is not None:                 # keep history aligned
-                    prev = prev[:, tensor.long()].contiguous()
+                perm = tensor.to(dtype=torch.long, device=DEVICE)
+                layer.permute(perm)
+                if prev is not None:
+                    prev = prev.index_select(1, perm)   # keep history aligned
                 print("[receiver] permutation applied")
                 continue
 
