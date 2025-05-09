@@ -1,48 +1,65 @@
-import socket, struct, zlib, numpy as np, torch
+"""Lightweight tensor send/receive helpers with size logging.
 
-# Packet header: 8-byte seed, 4-byte raw length, 4-byte compressed length
-HEADER_STRUCT = struct.Struct('!QII')
+Packet format (big‑endian):
+    kind : 1 byte  (b"D" = delta, b"P" = permutation)
+    seed : 8 bytes (uint64)
+    nraw : 4 bytes (uint32)  – uncompressed payload length
+    ncmp : 4 bytes (uint32)  – compressed length
+    data : ncmp bytes        – zlib‑compressed blob
 
+Only the *sender* uses the seed.  The receiver just echoes it back to
+reconstruct the same random mask.
+"""
 
-def send_tensor(sock: socket.socket, seed: int, tensor: torch.Tensor):
-    """Send (seed, delta) with fast zlib compression and log sizes."""
-    # ---- serialize ---------------------------------------------------------
-    raw = tensor.cpu().numpy().tobytes()
-    cmp = zlib.compress(raw, level=1)  # fast mode
+from __future__ import annotations
+import socket, struct, zlib
+import numpy as np, torch
 
-    # ---- lightweight instrumentation --------------------------------------
-    # Prints something like: [send] raw 524288 → cmp 128765 bytes
-    print(f"[send] raw {len(raw)} → cmp {len(cmp)} bytes")
+_HEADER = struct.Struct("!cQII")  # 1‑byte kind, 8‑byte seed, 4+4 lengths
 
-    # ---- transmit ----------------------------------------------------------
-    sock.sendall(HEADER_STRUCT.pack(seed, len(raw), len(cmp)) + cmp)
+# -----------------------------------------------------------------------------
+# Serialisation helpers
+# -----------------------------------------------------------------------------
 
-
-def recv_tensor(sock: socket.socket, shape, dtype, device):
-    """Receive compressed delta, return (seed, delta_tensor)."""
-    header = _recv_all(sock, HEADER_STRUCT.size)
-    if not header:
-        return None, None  # graceful EOF
-
-    seed, raw_len, cmp_len = HEADER_STRUCT.unpack(header)
-    payload = _recv_all(sock, cmp_len)
-    if payload is None:
-        return None, None
-
-    raw = zlib.decompress(payload)
-    if len(raw) != raw_len:
-        raise RuntimeError("corrupt payload")
-
-    arr = np.frombuffer(raw, dtype=np.float16).copy().reshape(shape)
-    return seed, torch.from_numpy(arr).to(device)
+def _pack(kind: bytes, seed: int, arr: np.ndarray) -> bytes:
+    raw = arr.tobytes()
+    cmp = zlib.compress(raw, level=1)
+    hdr = _HEADER.pack(kind, seed, len(raw), len(cmp))
+    print(f"[send] raw {len(raw):>7} → cmp {len(cmp):>7} bytes")
+    return hdr + cmp
 
 
-def _recv_all(sock, n: int):
-    """Read exactly *n* bytes from *sock* (or return None on EOF)."""
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+def _unpack(buf: bytes) -> tuple[str, int, np.ndarray]:
+    kind, seed, nraw, ncmp = _HEADER.unpack_from(buf)
+    raw = zlib.decompress(buf[_HEADER.size: _HEADER.size + ncmp], bufsize=nraw)
+    arr = np.frombuffer(raw, dtype=np.float32)  # dtype agreed out‑of‑band
+    return kind.decode(), seed, arr
+
+# -----------------------------------------------------------------------------
+# Public API
+# -----------------------------------------------------------------------------
+
+def send_tensor(sock: socket.socket, seed: int, tensor: torch.Tensor, kind: bytes = b"D") -> None:
+    """Blocking send of a tensor + seed over a connected socket."""
+    arr = tensor.detach().cpu().contiguous().numpy()
+    pkt = _pack(kind, seed, arr)
+    sock.sendall(pkt)
+
+
+def recv_tensor(sock: socket.socket) -> tuple[int, torch.Tensor, str]:
+    """Blocking receive; returns (seed, tensor, kind)."""
+    hdr = sock.recv(_HEADER.size)
+    if not hdr:
+        raise ConnectionError("socket closed")
+    kind, seed, nraw, ncmp = _HEADER.unpack(hdr)
+    data = bytearray()
+    while len(data) < ncmp:
+        chunk = sock.recv(ncmp - len(data))
         if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
+            raise ConnectionError("socket closed mid‑packet")
+        data.extend(chunk)
+    raw = zlib.decompress(data)
+    if len(raw) != nraw:
+        raise ValueError("decompress size mismatch")
+    tensor = torch.frombuffer(raw, dtype=torch.float32).clone()
+    return seed, tensor, kind.decode()
