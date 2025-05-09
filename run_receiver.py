@@ -45,12 +45,17 @@ def main() -> None:
                 break
 
             if kind == b'P':                         # permutation packet
-                perm = tensor.to(dtype=torch.long, device=DEVICE)
-                layer.permute(perm)
-                if prev is not None:
-                    prev = prev.index_select(1, perm)   # keep history aligned
+                # 1️⃣ cast dtype on CPU             (uint32 → int64)
+                perm_cpu  = tensor.to(dtype=torch.long)       # still on CPU
+                # 2️⃣ send to same device as weights (MPS/CUDA/CPU)
+                perm_dev  = perm_cpu.to(DEVICE)
+                layer.permute(perm_dev)
+
+                if prev is not None:                 # keep history aligned
+                    prev = prev.index_select(1, perm_dev)
                 print("[receiver] permutation applied")
                 continue
+
 
             # kind == b'D'  – delta tensor
             delta = tensor

@@ -48,8 +48,8 @@ def recv_tensor(sock: socket.socket,
         raise ValueError("size mismatch")
 
     if kind == b'P':
-        # permutation vector – uint32
-        perm = torch.frombuffer(raw, dtype=torch.uint32).clone().to(device)
+        # permutation vector – uint32 (stay on CPU; GPU lacks uint32)
+        perm = torch.frombuffer(raw, dtype=torch.uint32).clone()
         return kind, seed, perm
 
     # default: float tensor
