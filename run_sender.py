@@ -161,7 +161,7 @@ def main():
             if csv: csv.writerow([step,raw,None])
 
             # enqueue permutation job after warm-up
-            if step<=WARM_UP:
+            if step<=WARM_UP and args.mode=="sparse":
                 acts_buf.append(act.detach().cpu())
                 if step==WARM_UP:
                     perm_jobs.put(torch.cat(acts_buf,0))
