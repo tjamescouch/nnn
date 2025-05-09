@@ -1,108 +1,118 @@
 """
-run_receiver.py  –  persistent listener
-========================================================
-• Handles an unlimited sequence of sender sessions without restart.
-• Packet kinds:
-      b'D'  dense fp16 delta
-      b'S'  Bernoulli-masked sparse delta
-      b'P'  permutation vector (uint32)
+run_receiver.py  –  SPLIT-TRAIN (back-half)
+===========================================
+
+• Listens for packets:
+      'D'  dense fp16 activations
+      'Q'  Bernoulli-masked int8 activations
+      'P'  permutation vector (once, sparse mode)
+• Runs head + loss locally, computes ∂L/∂a_k
+• Sends gradient back as
+      'G'  Bernoulli-masked int8 gradient  (scale + int8 body)
+
+DataLoader uses *shuffle=False* so it stays in lock-step with the sender.
 """
 
 from __future__ import annotations
-import argparse, socket, torch
-from .node  import SparseDenseLayer
-from .comms import recv_tensor
+import argparse, secrets, socket, torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
 
-DTYPE   = torch.float16
-DEVICE  = ("cuda" if torch.cuda.is_available()
-           else "mps" if torch.backends.mps.is_available()
-           else "cpu")
-N_UNITS = 1024
-BATCH   = 256
+from .node  import SparseDenseLayer   # just for bernoulli helper
+from .comms import recv_tensor, send_qtensor
+from .utils.permutation import spectral_perm     # needed to permute columns
 
-# ---------------------------------------------------------------------------
+# ─── hyper-params & globals ──────────────────────────────────────────────
+BATCH       = 128
+IN_DIM      = 1024            # matches sender’s sparse layer output
+SPARSE_Q    = 0.05
+DTYPE_SEND  = torch.float16
+DEVICE      = ("cuda" if torch.cuda.is_available()
+               else "mps" if torch.backends.mps.is_available()
+               else "cpu")
 
-def process_stream(conn: socket.socket,
-                   layer: SparseDenseLayer,
-                   keep_p: float,
-                   sparse_q: float) -> None:
-    """Handle one sender until it closes the socket."""
-    prev: torch.Tensor | None = None
+CIFAR_MEAN, CIFAR_STD = (0.491,0.482,0.447), (0.247,0.243,0.262)
 
-    while True:
-        kind, seed, tensor = recv_tensor(conn, dtype=DTYPE, device="cpu")
-        if kind is None:            # clean EOF
-            print("[receiver] client closed")
-            break
+def loaders(batch):
+    tfm = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(CIFAR_MEAN, CIFAR_STD),
+    ])
+    tr = datasets.CIFAR10("data", True,  download=True, transform=tfm)
+    return DataLoader(tr, batch, shuffle=False, num_workers=2, pin_memory=True)
 
-        # --- permutation -----------------------------------------------------
-        if kind == b'P':
-            perm_cpu = tensor.to(torch.long)          # uint32 -> int64
-            perm_dev = perm_cpu.to(DEVICE)
-            layer.permute(perm_dev)
+def bern_mask(shape, p, seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return torch.bernoulli(torch.full(shape, p, device=device), generator=g)
 
-            if prev is not None and prev.ndim == 2:
-                prev = prev.index_select(1, perm_dev)
+# ─── receiver main ───────────────────────────────────────────────────────
+def main():
+    pa = argparse.ArgumentParser()
+    pa.add_argument("--ip", default="0.0.0.0")
+    pa.add_argument("--port", type=int, default=6006)
+    args = pa.parse_args()
 
-            print("[receiver] permutation applied (len =", len(perm_cpu), ")")
-            continue
+    # head + loss
+    layer = nn.Linear(IN_DIM, 10, bias=True, dtype=torch.float32).to(DEVICE)
+    opt   = torch.optim.Adam(layer.parameters(), lr=3e-4)
+    crit  = nn.CrossEntropyLoss()
 
-        # --- dense delta -----------------------------------------------------
-        if kind == b'D':
-            delta = tensor.to(DEVICE, non_blocking=True)
-
-        # --- sparse Bernoulli delta -----------------------------------------
-        elif kind == b'S':
-            delta = tensor.to(DEVICE, non_blocking=True)
-
-        elif kind == b'Q':                                # quantised sparse delta
-            scale, qvals = tensor        # tensor is (scale ,float) tuple from comms.py
-            delta = (qvals.float() * scale).to(DEVICE)
-
-        else:  # unknown packet
-            print("[receiver] warning: unknown packet kind", kind)
-            continue
-
-        # apply delta -----------------------------------------------------------------
-        if prev is None or prev.shape != delta.shape:        # ← ADD this check
-            prev = torch.zeros_like(delta, device=DEVICE)   #   re-align buffer
-        prev.add_(delta)
-
-# ---------------------------------------------------------------------------
-
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--ip",        default="0.0.0.0")
-    ap.add_argument("--port",      type=int, default=6006)
-    ap.add_argument("--keep-p",    type=float, default=0.10)
-    ap.add_argument("--sparse-q",  type=float, default=0.10)
-    args = ap.parse_args()
-
-    layer = SparseDenseLayer(N_UNITS, N_UNITS,
-                             keep_p=args.keep_p,
-                             dtype=DTYPE).to(DEVICE)
+    dl = loaders(BATCH)                 # shuffle=False
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((args.ip, args.port))
-    srv.listen(1)
-    print(f"[receiver] listening on {args.ip}:{args.port}  (Ctrl-C to exit)")
+    srv.bind((args.ip, args.port)); srv.listen(1)
+    conn, addr = srv.accept(); print("receiver connected from", addr)
+
+    perm_applied = False
+    batch_iter   = iter(dl)
 
     try:
-        while True:                           # accept-loop
-            conn, addr = srv.accept()
-            print("[receiver] connected from", addr)
-            try:
-                process_stream(conn, layer, args.keep_p, args.sparse_q)
-            except Exception as e:
-                print("[receiver] connection error:", e)
-            finally:
-                conn.close()
-    except KeyboardInterrupt:
-        print("\n[receiver] shutting down")
-    finally:
-        srv.close()
+        while True:
+            # ── recv activation packet (blocks) ─────────────────────────
+            kind, seed, payload = recv_tensor(conn)
+            if kind is None: break                      # clean shutdown
 
-# ---------------------------------------------------------------------------
+            if kind == b'P':                            # permutation
+                perm = payload.to(torch.long).to(DEVICE)
+                layer.weight.data.copy_(layer.weight.data[:, perm])
+                perm_applied = True
+                continue
+
+            if kind == b'D':                            # dense fp16
+                act = payload.to(DEVICE).requires_grad_()
+            elif kind == b'Q':                          # sparse int8
+                scale, qvals = payload
+                act = (qvals.float() * scale).to(DEVICE).requires_grad_()
+            else:
+                print("unknown kind", kind); break
+
+            # ── get matching labels (shuffle=False keeps lock-step) ────
+            try:
+                xb, yb = next(batch_iter)
+            except StopIteration:
+                batch_iter = iter(dl); xb, yb = next(batch_iter)
+            yb = yb.to(DEVICE)
+
+            # ── forward + backward through head only ───────────────────
+            logits = layer(act)
+            loss   = crit(logits, yb)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+
+            grad = act.grad.detach().to(DTYPE_SEND)     # fp16 grad
+
+            # ── sparsify + quantise gradient, send back ────────────────
+            seed_g = secrets.randbits(64)
+            mask = bern_mask(grad.shape, SPARSE_Q, seed_g, DEVICE).to(DTYPE_SEND)
+            sparse = (grad * mask) / SPARSE_Q
+            scale_g = sparse.abs().max().float().clamp_min(1e-8) / 127
+            qvals_g = (sparse / scale_g).round().to(torch.int8)
+
+            send_qtensor(conn, seed_g, float(scale_g), qvals_g.cpu(), kind=b'G')
+
+    finally:
+        conn.close(); srv.close()
+
 if __name__ == "__main__":
     main()

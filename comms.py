@@ -77,7 +77,7 @@ def recv_tensor(sock: socket.socket,
         # permutation vector – uint32 (stay on CPU; GPU lacks uint32)
         perm = torch.frombuffer(raw, dtype=torch.uint32).clone()
         return kind, seed, perm
-    if kind == b'Q':
+    if kind in (b'Q', b'G'):
         raw  = zstd.ZstdDecompressor().decompress(cmp)
         scale = struct.unpack('<f', raw[:4])[0]
         qvals = torch.frombuffer(raw[4:], dtype=torch.int8).clone().to(device)
