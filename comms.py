@@ -8,7 +8,7 @@ def send_tensor(sock: socket.socket,
                 seed: int,
                 tensor: torch.Tensor,
                 kind: bytes = b'D',
-                level: int = 1):
+                level: int = 1) -> int:
     """
     kind b'D'  – delta activations (float16)
          b'P'  – permutation vector  (uint32)
@@ -18,6 +18,7 @@ def send_tensor(sock: socket.socket,
     header = _HEADER.pack(kind, seed, len(raw), len(cmp))
     sock.sendall(header + cmp)
     print(f"[send] raw {len(raw):7d} → cmp {len(cmp):7d} bytes")
+    return len(cmp)
 
 def _recvall(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()

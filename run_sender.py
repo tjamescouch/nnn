@@ -28,11 +28,15 @@ WARM_UP    = 256            # batches before first permutation
 TARGET_ACC = 0.60
 
 # ─────────────────────────────────────  data
+def _to_vec(img: torch.Tensor) -> torch.Tensor:
+    """28×28 image → 784-D flat vector (picklable)."""
+    return img.view(-1)
+
 def get_loaders(batch: int, workers: int = 2):
     tfm = transforms.Compose([
         transforms.ToTensor(),                       # [0,1]
-        transforms.Normalize((0.286,), (0.353,)),    # mean/std of Fashion-MNIST
-        transforms.Lambda(lambda x: x.view(-1))      # 28×28 → 784 flat
+        transforms.Normalize((0.286,), (0.353,)),    # mean/std Fashion-MNIST
+        transforms.Lambda(_to_vec),                  # 28×28 → 784
     ])
     train_ds = datasets.FashionMNIST("data", train=True,  download=True, transform=tfm)
     test_ds  = datasets.FashionMNIST("data", train=False, download=True, transform=tfm)
