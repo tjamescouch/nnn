@@ -27,4 +27,4 @@ Use `--ip` to point the sender at another LAN machine.
 * PyTorch ≥ 2.1 (`pip install torch`)  
 * NumPy
 
-The code auto‑detects CUDA; otherwise it falls back to CPU.
+The code auto‑detects CUDA; otherwise it falls back to MPS.

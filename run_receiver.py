@@ -11,7 +11,7 @@ def main():
     p.add_argument('--keep-p', type=float, default=0.1)
     args = p.parse_args()
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = 'cuda' if torch.cuda.is_available() else 'mps'
     layer  = SparseDenseLayer(1024, 1024, keep_p=args.keep_p).to(device)
     prev   = torch.zeros(256, 1024, device=device, dtype=torch.float16)
 
