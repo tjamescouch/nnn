@@ -102,10 +102,10 @@ def main() -> None:
             opt.step()
 
             # -------- delta to send -------------------------------------------
-            if prev_act is None:
-                delta = act.detach()
+            if prev_act is None or prev_act.shape[0] != act.shape[0]:
+                delta = act.detach()                 # first step or size mismatch
             else:
-                delta = (act - prev_act).detach()
+                delta = (act - prev_act).detach()    # true delta, same batch size
             prev_act = act.detach()
 
             if args.mode == "sparse":
