@@ -65,14 +65,12 @@ def main():
     epoch_idx = 0
 
 
-    dl = loaders(BATCH)                 # shuffle=False
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind((args.ip, args.port)); srv.listen(1)
     conn, addr = srv.accept(); print("receiver connected from", addr)
 
     perm_applied = False
-    batch_iter   = iter(dl)
 
     try:
         while True:
@@ -113,14 +111,14 @@ def main():
 
             # ── forward + backward through head only ───────────────────
             logits = layer(act)
-            loss   = crit(logits, yb)
+            loss   = crit(logits, last_labels)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
 
             # accumulate accuracy
-            correct += (logits.argmax(1) == yb).sum().item()
-            total   += yb.size(0)
+            correct += (logits.argmax(1) == last_labels).sum().item()
+            total   += last_labels.size(0)
             batch_seen += 1
 
             if batch_seen == BATCHES_PER_EPOCH:

@@ -37,15 +37,14 @@ DEVICE = ("cuda" if torch.cuda.is_available()
 CIFAR_MEAN, CIFAR_STD = (0.491,0.482,0.447), (0.247,0.243,0.262)
 
 # ─── data (shuffle=False keeps sender/receiver in lock-step) ─────────────
-def loaders(batch):
+def loaders(batch, shuffle):
     tfm = transforms.Compose([
         transforms.ToTensor(),
         transforms.Normalize(CIFAR_MEAN, CIFAR_STD),
     ])
     tr = datasets.CIFAR10("data", True,  download=True, transform=tfm)
     te = datasets.CIFAR10("data", False, download=True, transform=tfm)
-    return (DataLoader(tr,batch,shuffle=False,num_workers=2,pin_memory=True),
-            DataLoader(te,batch,shuffle=False,num_workers=2,pin_memory=True))
+    return (DataLoader(tr,batch,shuffle=True,num_workers=2,pin_memory=True), None)
 
 # ─── model pieces ────────────────────────────────────────────────────────
 class Frontend(nn.Module):
@@ -73,7 +72,7 @@ def main():
     layer=SparseDenseLayer(IN_DIM,N_UNITS,keep_p=KEEP_P,dtype=DTYPE_TRAIN).to(DEVICE)
     opt=torch.optim.Adam(list(front.parameters())+list(layer.parameters()),lr=3e-4)
 
-    train_loader,test_loader=loaders(BATCH)
+    train_loader,test_loader=loaders(BATCH, shuffle=True)
 
     csv=None
     if args.csv:
