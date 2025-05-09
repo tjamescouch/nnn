@@ -1,65 +1,57 @@
-"""Lightweight tensor send/receive helpers with size logging.
+import struct, zlib, socket, torch
 
-Packet format (big‑endian):
-    kind : 1 byte  (b"D" = delta, b"P" = permutation)
-    seed : 8 bytes (uint64)
-    nraw : 4 bytes (uint32)  – uncompressed payload length
-    ncmp : 4 bytes (uint32)  – compressed length
-    data : ncmp bytes        – zlib‑compressed blob
+# ---------------------------------------------------------------------
+# Packet header: kind | seed | nraw | ncmp  (big-endian)
+_HEADER = struct.Struct('!cQII')
 
-Only the *sender* uses the seed.  The receiver just echoes it back to
-reconstruct the same random mask.
-"""
+def send_tensor(sock: socket.socket,
+                seed: int,
+                tensor: torch.Tensor,
+                kind: bytes = b'D',
+                level: int = 1):
+    """
+    kind b'D'  – delta activations (float16)
+         b'P'  – permutation vector  (uint32)
+    """
+    raw = tensor.cpu().numpy().tobytes()
+    cmp = zlib.compress(raw, level)
+    header = _HEADER.pack(kind, seed, len(raw), len(cmp))
+    sock.sendall(header + cmp)
+    print(f"[send] raw {len(raw):7d} → cmp {len(cmp):7d} bytes")
 
-from __future__ import annotations
-import socket, struct, zlib
-import numpy as np, torch
-
-_HEADER = struct.Struct("!cQII")  # 1‑byte kind, 8‑byte seed, 4+4 lengths
-
-# -----------------------------------------------------------------------------
-# Serialisation helpers
-# -----------------------------------------------------------------------------
-
-def _pack(kind: bytes, seed: int, arr: np.ndarray) -> bytes:
-    raw = arr.tobytes()
-    cmp = zlib.compress(raw, level=1)
-    hdr = _HEADER.pack(kind, seed, len(raw), len(cmp))
-    print(f"[send] raw {len(raw):>7} → cmp {len(cmp):>7} bytes")
-    return hdr + cmp
-
-
-def _unpack(buf: bytes) -> tuple[str, int, np.ndarray]:
-    kind, seed, nraw, ncmp = _HEADER.unpack_from(buf)
-    raw = zlib.decompress(buf[_HEADER.size: _HEADER.size + ncmp], bufsize=nraw)
-    arr = np.frombuffer(raw, dtype=np.float32)  # dtype agreed out‑of‑band
-    return kind.decode(), seed, arr
-
-# -----------------------------------------------------------------------------
-# Public API
-# -----------------------------------------------------------------------------
-
-def send_tensor(sock: socket.socket, seed: int, tensor: torch.Tensor, kind: bytes = b"D") -> None:
-    """Blocking send of a tensor + seed over a connected socket."""
-    arr = tensor.detach().cpu().contiguous().numpy()
-    pkt = _pack(kind, seed, arr)
-    sock.sendall(pkt)
-
-
-def recv_tensor(sock: socket.socket) -> tuple[int, torch.Tensor, str]:
-    """Blocking receive; returns (seed, tensor, kind)."""
-    hdr = sock.recv(_HEADER.size)
-    if not hdr:
-        raise ConnectionError("socket closed")
-    kind, seed, nraw, ncmp = _HEADER.unpack(hdr)
-    data = bytearray()
-    while len(data) < ncmp:
-        chunk = sock.recv(ncmp - len(data))
+def _recvall(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while n:
+        chunk = sock.recv(n)
         if not chunk:
-            raise ConnectionError("socket closed mid‑packet")
-        data.extend(chunk)
-    raw = zlib.decompress(data)
+            raise EOFError("socket closed")
+        buf.extend(chunk)
+        n -= len(chunk)
+    return bytes(buf)
+
+def recv_tensor(sock: socket.socket,
+                dtype: torch.dtype = torch.float16,
+                device: str | torch.device = 'cpu'):
+    """
+    Returns (kind: bytes, seed: int, tensor: torch.Tensor or torch.LongTensor)
+    """
+    try:
+        header = _recvall(sock, _HEADER.size)
+    except EOFError:
+        return None, None, None
+
+    kind, seed, nraw, ncmp = _HEADER.unpack(header)
+    cmp  = _recvall(sock, ncmp)
+    raw  = zlib.decompress(cmp)
+
     if len(raw) != nraw:
-        raise ValueError("decompress size mismatch")
-    tensor = torch.frombuffer(raw, dtype=torch.float32).clone()
-    return seed, tensor, kind.decode()
+        raise ValueError("size mismatch")
+
+    if kind == b'P':
+        # permutation vector – uint32
+        perm = torch.frombuffer(raw, dtype=torch.uint32).clone().to(device)
+        return kind, seed, perm
+
+    # default: float tensor
+    tensor = torch.frombuffer(raw, dtype=dtype).clone().to(device)
+    return kind, seed, tensor
