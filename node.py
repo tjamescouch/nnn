@@ -2,37 +2,48 @@ import torch
 from .mask import prng_mask
 
 class SparseDenseLayer(torch.nn.Module):
-    """Dense linear layer that applies a random binary mask to its inputs.
-    Also exposes a `permute()` helper so the caller can reorder neurons
-    (row + column permutation) without changing the layer’s function.
+    """Dense layer with optional random input masking.
+
+    The layer is *permutation‑equivariant*: if you simultaneously reorder the
+    **rows** (outputs) and **columns** (inputs) of its weight matrix, the
+    computed function is identical provided upstream and downstream tensors
+    are permuted the same way.  That property lets us introduce dynamic
+    neuron re‑ordering later.
     """
 
-    def __init__(self, in_features, out_features, keep_p: float = 0.1, dtype=torch.float16):
+    def __init__(self, in_features: int, out_features: int, *, keep_p: float = 0.1,
+                 dtype=torch.float32, device=None):
         super().__init__()
-        self.linear = torch.nn.Linear(in_features, out_features, bias=False, dtype=dtype)
-        self.keep_p = keep_p
-
-    @torch.no_grad()
-    def forward(self, x: torch.Tensor, seed: int):
-        """Masked forward pass reproducing the exact mask on every peer."""
-        mask = prng_mask(x.shape, self.keep_p, seed, x.device, x.dtype)
-        x_hat = x * mask / self.keep_p  # rescale so E[x_hat] = x
-        return self.linear(x_hat)
+        self.keep_p = float(keep_p)
+        self.linear = torch.nn.Linear(in_features, out_features, bias=False,
+                                      dtype=dtype, device=device)
 
     # ---------------------------------------------------------------------
-    # NEW: in‑place neuron re‑ordering  ➜  permutation‑equivariant property
+    # Forward
     # ---------------------------------------------------------------------
-    @torch.no_grad()
-    def permute(self, perm):
-        """Apply the same row+column permutation to keep the mapping intact.
+    def forward(self, x: torch.Tensor, seed: int | None = None):
+        """Optionally masks *inputs* with Bernoulli(p).
 
-        Args
-        -----
-        perm (Sequence[int] | torch.Tensor | numpy.ndarray):
-            A permutation of length `out_features`.
+        • If *seed* is given, the mask is reproducible (use the same seed on
+          receiver and sender).
+        • If keep_p == 1.0 the call is just `self.linear(x)`.
         """
-        if isinstance(perm, torch.Tensor):
-            perm = perm.to(self.linear.weight.device, non_blocking=True)
-        #   W' = P W Pᵀ   where P is the permutation matrix.
-        w = self.linear.weight.data
-        w[:] = w[perm][:, perm]
+        if self.keep_p < 1.0:
+            if seed is None:
+                mask = (torch.rand_like(x, dtype=torch.float32) < self.keep_p).to(x.dtype)
+            else:
+                mask = prng_mask(x.shape, self.keep_p, seed, device=x.device, dtype=x.dtype)
+            x = x * mask
+        return self.linear(x)
+
+    # ------------------------------------------------------------------
+    # Permutation helper (for neuron re‑ordering experiments)
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def permute(self, perm: torch.Tensor | list):
+        """In‑place row+column permutation of the weight matrix."""
+        if isinstance(perm, list):
+            perm = torch.tensor(perm, dtype=torch.long, device=self.linear.weight.device)
+        w = self.linear.weight
+        w.copy_(w[perm][:, perm])
+        # No bias, but if you add one later you’d need to permute it here.
