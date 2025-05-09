@@ -138,16 +138,6 @@ def main():
 
         print(f"[sender] epoch {epoch} time {(time.perf_counter()-epoch_t0):.2f}s")
 
-        # --- quick local accuracy (optional sanity) -------------------
-        front.eval(); layer.eval()
-        correct=total=0
-        with torch.no_grad():
-            for xb,yb in test_loader:
-                xb=xb.to(DEVICE); yb=yb.to(DEVICE)
-                logits=layer(front(xb))
-                correct+=(logits.argmax(1)==yb).sum().item(); total+=yb.size(0)
-        print(f"[epoch {epoch}] dummy top-1 {(correct/total)*100:5.2f}%")
-        if epoch==1: break                       # stop early; accuracy meaningless
     
 
     if csv: f.close()

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse, secrets, socket, torch, torch.nn as nn, torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
+import time
 
 from .node  import SparseDenseLayer   # just for bernoulli helper
 from .comms import recv_tensor, send_qtensor
@@ -61,6 +62,7 @@ def main():
     correct = total = batch_seen = 0
     BATCHES_PER_EPOCH = 50_000 // BATCH    # CIFAR-10 train set size / batch
     epoch_t0 = time.perf_counter()
+    epoch_idx = 0
 
 
     dl = loaders(BATCH)                 # shuffle=False
