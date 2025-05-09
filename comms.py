@@ -22,8 +22,12 @@ def send_tensor(sock: socket.socket,
     print(f"[send] raw {len(raw):7d} → cmp {len(cmp):7d} bytes")
     return len(cmp)
 
-def send_qtensor(sock: socket.socket, seed: int,
-                 scale: float, qvals: torch.Tensor) -> int:
+def send_qtensor(sock: socket.socket,
+                 seed: int,
+                 scale: float,
+                 qvals: torch.Tensor,
+                 kind: bytes = b'Q') -> int:   # ← add parameter with default
+
     """
     Quantised tensor codec (kind b'Q').
 
@@ -34,11 +38,10 @@ def send_qtensor(sock: socket.socket, seed: int,
     assert qvals.dtype == torch.int8 and qvals.is_contiguous()
     raw = struct.pack('<f', scale) + qvals.cpu().numpy().tobytes()
 
-    import zstandard as zstd
     cmp = zstd.ZstdCompressor(level=3).compress(raw)
 
     nraw, ncmp = len(raw), len(cmp)
-    header = _HEADER.pack(b'Q', seed, nraw, ncmp)
+    header = _HEADER.pack(kind, seed, nraw, ncmp)
     sock.sendall(header + cmp)
     print(f"[send Q] raw {nraw:7d} → cmp {ncmp:7d} bytes")
     return ncmp

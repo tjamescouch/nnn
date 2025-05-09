@@ -78,11 +78,17 @@ def main():
                 perm_applied = True
                 continue
 
-            if kind == b'D':                            # dense fp16
-                act = payload.to(DEVICE).requires_grad_()
-            elif kind == b'Q':                          # sparse int8
+            if kind == b'D':                          # dense fp16
+                batch = payload.numel() // IN_DIM
+                act = (payload.to(torch.float32)                # ← cast to fp32
+                       .view(batch, IN_DIM)
+                       .to(DEVICE)
+                       .requires_grad_())
+
+            elif kind == b'Q':                        # sparse int-8
                 scale, qvals = payload
-                act = (qvals.float() * scale).to(DEVICE).requires_grad_()
+                batch = qvals.numel() // IN_DIM
+                act = (qvals.float() * scale).to(DEVICE).view(batch, IN_DIM).requires_grad_()
             else:
                 print("unknown kind", kind); break
 
