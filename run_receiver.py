@@ -57,6 +57,10 @@ def main():
     opt   = torch.optim.Adam(layer.parameters(), lr=3e-4)
     crit  = nn.CrossEntropyLoss()
 
+    # ----- accuracy counters -------------------------------------------------
+    correct = total = batch_seen = 0
+    BATCHES_PER_EPOCH = 50_000 // BATCH    # CIFAR-10 train set size / batch
+
     dl = loaders(BATCH)                 # shuffle=False
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -105,6 +109,14 @@ def main():
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
+
+            # accumulate accuracy
+            correct += (logits.argmax(1) == yb).sum().item()
+            total   += yb.size(0)
+            batch_seen += 1
+            if batch_seen == BATCHES_PER_EPOCH:     # end of one epoch
+                print(f"[receiver] epoch accuracy {correct/total*100:5.2f}%")
+                correct = total = batch_seen = 0
 
             grad = act.grad.detach().to(DTYPE_SEND)     # fp16 grad
 
