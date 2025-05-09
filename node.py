@@ -15,26 +15,38 @@ class SparseDenseLayer(torch.nn.Module):
                  dtype=torch.float32, device=None):
         super().__init__()
         self.keep_p = float(keep_p)
-        self.linear = torch.nn.Linear(in_features, out_features, bias=False,
+        self.linear = torch.nn.Linear(in_features, out_features, bias=True,
                                       dtype=dtype, device=device)
 
     # ---------------------------------------------------------------------
     # Forward
     # ---------------------------------------------------------------------
-    def forward(self, x: torch.Tensor, seed: int | None = None):
-        """Optionally masks *inputs* with Bernoulli(p).
+    def forward(self, x: torch.Tensor, seed: int | None = None) -> torch.Tensor:
+        """
+        Forward pass with optional Bernoulli input mask.
 
-        • If *seed* is given, the mask is reproducible (use the same seed on
-          receiver and sender).
-        • If keep_p == 1.0 the call is just `self.linear(x)`.
+        Parameters
+        ----------
+        x : Tensor [B, in_f]       – fp32 for training stability
+        seed : int | None          – 64-bit seed for reproducible masking
+                                    (use the same seed on receiver if you need
+                                    deterministic behaviour).  If None, mask is
+                                    drawn from the default RNG.
+
+        Returns
+        -------
+        Tensor [B, out_f]          – same dtype as layer weights (typically fp32)
         """
         if self.keep_p < 1.0:
             if seed is None:
-                mask = (torch.rand_like(x, dtype=torch.float32) < self.keep_p).to(x.dtype)
+                mask = (torch.rand_like(x, dtype=torch.float32) < self.keep_p)
             else:
-                mask = prng_mask(x.shape, self.keep_p, seed, device=x.device, dtype=x.dtype)
-            x = x * mask
-        return self.linear(x)
+                mask = prng_mask(x.shape, self.keep_p, seed,
+                                device=x.device, dtype=torch.float32)
+            # cast mask to input dtype (fp32) and apply
+            x = x * mask.to(dtype=x.dtype)
+
+        return self.linear(x)  # bias=True, returns fp32
 
     # ------------------------------------------------------------------
     # Permutation helper (for neuron re‑ordering experiments)

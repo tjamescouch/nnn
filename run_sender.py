@@ -2,27 +2,34 @@
 run_sender.py  –  Train-and-stream demo (Fashion-MNIST)
 =======================================================
 • FC-784→1024 sparse layer (input mask keep-p) + ReLU + 10-way head
-• Two modes:
+• Two modes
       baseline  – dense fp16 activations   (kind='D')
       sparse    – Bernoulli-masked deltas (kind='S', keep-q)
+• Training runs in fp32 for stable gradients; only the tensor we send is
+  cast to fp16.
 • Stops when test accuracy ≥ 60 % and prints wall-clock + bytes sent
 """
 
 from __future__ import annotations
 import argparse, csv, pathlib, secrets, socket, time
-import torch, torch.nn as nn, torch.nn.functional as F
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
-from .node   import SparseDenseLayer
-from .comms  import send_tensor
+from .node import SparseDenseLayer
+from .comms import send_tensor
 from .utils.permutation import spectral_perm
 
 # ─────────────────────────────────────  constants
-DTYPE      = torch.float16
-DEVICE     = ("cuda" if torch.cuda.is_available()
-              else "mps" if torch.backends.mps.is_available()
-              else "cpu")
+DTYPE_TRAIN  = torch.float32   # training precision
+DTYPE_SEND   = torch.float16   # bandwidth-friendly stream dtype
+DEVICE       = ("cuda" if torch.cuda.is_available()
+                else "mps" if torch.backends.mps.is_available()
+                else "cpu")
+
 BATCH      = 256
 N_UNITS    = 1024
 WARM_UP    = 256               # batches before first permutation
@@ -41,8 +48,10 @@ def get_loaders(batch: int, workers: int = 2):
     ])
     train_ds = datasets.FashionMNIST("data", train=True,  download=True, transform=tfm)
     test_ds  = datasets.FashionMNIST("data", train=False, download=True, transform=tfm)
-    return (DataLoader(train_ds, batch_size=batch, shuffle=True,  num_workers=workers, pin_memory=True),
-            DataLoader(test_ds,  batch_size=batch, shuffle=False, num_workers=workers, pin_memory=True))
+    return (DataLoader(train_ds, batch_size=batch, shuffle=True,
+                       num_workers=workers, pin_memory=True),
+            DataLoader(test_ds,  batch_size=batch, shuffle=False,
+                       num_workers=workers, pin_memory=True))
 
 # ─────────────────────────────────────  mask helper
 def bernoulli_mask(shape: tuple[int, ...], p: float, seed: int,
@@ -56,25 +65,27 @@ def main() -> None:
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, default=6006)
     ap.add_argument("--mode", choices=["baseline", "sparse"], default="baseline")
-    ap.add_argument("--keep-p",   type=float, default=0.10, help="input mask prob p")
+    ap.add_argument("--keep-p",   type=float, default=0.50, help="input mask prob p")
     ap.add_argument("--sparse-q", type=float, default=0.10, help="output keep-prob q (sparse mode)")
     ap.add_argument("--csv")
     args = ap.parse_args()
 
-    # ── connect to receiver ────────────────────────────────────────────────
+    # ── connect to receiver ───────────────────────────────────────────────
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.connect((args.host, args.port))
     print(f"[sender] connected to {args.host}:{args.port}")
 
-    # ── model ──────────────────────────────────────────────────────────────
-    layer = SparseDenseLayer(784, N_UNITS, keep_p=args.keep_p, dtype=DTYPE).to(DEVICE)
-    head  = nn.Linear(N_UNITS, 10, dtype=DTYPE).to(DEVICE)
+    # ── model (fp32 training) ─────────────────────────────────────────────
+    layer = SparseDenseLayer(784, N_UNITS,
+                             keep_p=args.keep_p,
+                             dtype=DTYPE_TRAIN).to(DEVICE)   # bias=True in class
+    head  = nn.Linear(N_UNITS, 10, bias=True, dtype=DTYPE_TRAIN).to(DEVICE)
     opt   = torch.optim.Adam(list(layer.parameters()) + list(head.parameters()), lr=1e-3)
 
     train_loader, test_loader = get_loaders(BATCH)
     criterion = nn.CrossEntropyLoss()
 
-    # ── logging ────────────────────────────────────────────────────────────
+    # ── logging ───────────────────────────────────────────────────────────
     bytes_sent = 0
     csv_writer = None
     if args.csv:
@@ -83,72 +94,75 @@ def main() -> None:
         csv_writer = csv.writer(f)
         csv_writer.writerow(["step", "raw_bytes", "cmp_bytes"])
 
-    # ── state ──────────────────────────────────────────────────────────────
-    prev_act: torch.Tensor | None = None
-    acts_buf: list[torch.Tensor]  = []
+    # ── state ─────────────────────────────────────────────────────────────
+    prev_send: torch.Tensor | None = None      # fp16 tensor used for delta
+    acts_buf:  list[torch.Tensor]  = []
 
     t0   = time.time()
     step = 0
-    for epoch in range(100):                      # plenty; we'll break at 60 %
+    for epoch in range(100):
         layer.train(); head.train()
         for xb, yb in train_loader:
             step += 1
-            xb = xb.to(DEVICE, dtype=DTYPE);  yb = yb.to(DEVICE)
+            xb = xb.to(DEVICE, dtype=DTYPE_TRAIN)
+            yb = yb.to(DEVICE)
 
-            # forward + loss (cast logits to fp32 for stable grad on Apple GPUs)
-            act   = layer(xb)
-            logits = head(F.relu(act)).float()
-            loss  = criterion(logits, yb)
+            # forward / backward in fp32
+            act = layer(xb)                       # fp32
+            logits = head(F.relu(act))            # fp32
+            loss = criterion(logits, yb)
 
-            # backward
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
 
-            # --- build delta ---------------------------------------------------
-            if prev_act is None or prev_act.shape != act.shape:
-                delta = act.detach()                     # first frame or size change
-            else:
-                delta = (act - prev_act).detach()
-            prev_act = act.detach()
+            # -------- prepare tensor for streaming (fp16) -----------------
+            act_send = act.detach().to(DTYPE_SEND)
 
-            # --- sparsify (if requested) ---------------------------------------
+            if prev_send is None or prev_send.shape != act_send.shape:
+                delta_send = act_send
+            else:
+                delta_send = act_send - prev_send
+            prev_send = act_send
+
+            # -------- optional sparsification -----------------------------
             if args.mode == "sparse":
                 seed_out = secrets.randbits(64)
-                mask = bernoulli_mask(delta.shape, args.sparse_q, seed_out, DEVICE)
-                delta_to_send = (delta * mask) / args.sparse_q   # unbiased
+                mask = bernoulli_mask(delta_send.shape, args.sparse_q,
+                                      seed_out, DEVICE).to(DTYPE_SEND)
+                delta_send = (delta_send * mask) / args.sparse_q
                 kind = b'S'; seed_field = seed_out
             else:
-                delta_to_send = delta
-                kind = b'D';   seed_field = 0
+                kind = b'D'; seed_field = 0
 
-            raw_bytes = delta_to_send.numel() * delta_to_send.element_size()
-            cmp_bytes = send_tensor(sock, seed_field, tensor=delta_to_send.cpu(), kind=kind)
+            raw_bytes = delta_send.numel() * delta_send.element_size()
+            cmp_bytes = send_tensor(sock, seed_field,
+                                    tensor=delta_send.cpu(), kind=kind)
             bytes_sent += cmp_bytes
-
             if csv_writer:
                 csv_writer.writerow([step, raw_bytes, cmp_bytes])
 
-            # --- permutation after warm-up -------------------------------------
+            # -------- permutation after warm-up ---------------------------
             if step <= WARM_UP:
-                acts_buf.append(act.detach().cpu())
+                acts_buf.append(act.detach().cpu())    # fp32 for co-activation
                 if step == WARM_UP:
                     perm = spectral_perm(torch.cat(acts_buf, 0))
                     send_tensor(sock, 0, perm.to(torch.uint32), kind=b'P')
-                    layer.permute(perm.to(DEVICE))
-                    head.weight.data[:] = head.weight.data[:, perm]   # shuffle cols *once*
+                    layer.permute(perm.to(DEVICE))         # rows only
+                    head.weight.data[:] = head.weight.data[:, perm]  # shuffle cols once
                     acts_buf.clear()
                     print("[sender] permutation applied")
 
-        # --- evaluation --------------------------------------------------------
+        # -------- evaluation ---------------------------------------------
         layer.eval(); head.eval()
         correct = 0; total = 0
         with torch.no_grad():
             for xb, yb in test_loader:
-                xb = xb.to(DEVICE, dtype=DTYPE);  yb = yb.to(DEVICE)
+                xb = xb.to(DEVICE, dtype=DTYPE_TRAIN);  yb = yb.to(DEVICE)
                 logits = head(F.relu(layer(xb)))
                 correct += (logits.argmax(1) == yb).sum().item()
                 total   += yb.size(0)
+
         acc = correct / total
         print(f"[epoch {epoch}] test accuracy {acc*100:5.2f}%")
 
