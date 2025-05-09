@@ -106,8 +106,11 @@ def main():
                 qvals=(sparse/scale).round().to(torch.int8)
                 raw=qvals.numel()+4
                 cmp=send_qtensor(sock,seed,float(scale),qvals.cpu())
+            send_tensor(sock, 0, yb.cpu().to(torch.uint8), kind=b'Y')
+
             bytes_sent+=cmp
             if csv: csv.writerow([step,raw,cmp])
+
 
             # ── warm-up permutation (sparse only) ─────────────────────
             if args.mode=="sparse" and not perm_applied and step<=WARM_UP:

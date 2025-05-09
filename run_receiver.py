@@ -92,6 +92,10 @@ def main():
                        .view(batch, IN_DIM)
                        .to(DEVICE)
                        .requires_grad_())
+                       
+            if kind == b'Y':
+                last_labels = payload.long().to(DEVICE)
+                continue
 
             elif kind == b'Q':                        # sparse int-8
                 scale, qvals = payload

@@ -85,6 +85,8 @@ def recv_tensor(sock: socket.socket,
         scale = struct.unpack('<f', raw[:4])[0]
         qvals = torch.frombuffer(raw[4:], dtype=torch.int8).clone().to(device)
         return kind, seed, (scale, qvals)
+    if kind == b'Y':
+        return kind, seed, torch.frombuffer(cmp, dtype=torch.uint8).clone().to(device)
 
     # default: float tensor
     tensor = torch.frombuffer(raw, dtype=dtype).clone().to(device)
