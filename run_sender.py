@@ -82,8 +82,10 @@ def main():
 
     acts_buf=[]; perm_applied=False; pending_perm=None
     t0=time.time(); bytes_sent=step=0
+    epoch_t0 = time.perf_counter()
+
+
     for epoch in range(40):
-        epoch_t0 = time.perf_counter()
         front.train(); layer.train()
         for xb,yb in train_loader:
             step+=1

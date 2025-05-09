@@ -126,7 +126,7 @@ def main():
                 # reset counters
                 correct = total = batch_seen = 0
                 epoch_idx += 1
-                epoch_t0 = time.perf_counter()
+                #epoch_t0 = time.perf_counter()
 
             grad = act.grad.detach().to(DTYPE_SEND)     # fp16 grad
 
