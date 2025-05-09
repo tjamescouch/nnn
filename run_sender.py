@@ -128,12 +128,21 @@ def main() -> None:
             # -------- optional sparsification -----------------------------
             if args.mode == "sparse":
                 seed_out = secrets.randbits(64)
-                mask = bernoulli_mask(delta_send.shape, args.sparse_q,
-                                      seed_out, DEVICE).to(DTYPE_SEND)
-                delta_send = (delta_send * mask) / args.sparse_q
-                kind = b'S'; seed_field = seed_out
-            else:
-                kind = b'D'; seed_field = 0
+                mask = bernoulli_mask(delta_send.shape, args.sparse_q, seed_out, DEVICE)
+                sparse = (delta_send * mask) / args.sparse_q          # still fp16
+
+                # ① quantise to int8
+                scale = sparse.abs().max().float().clamp_min(1e-9) / 127
+                qvals = (sparse / scale).round().to(torch.int8)
+
+                cmp_bytes = send_qtensor(sock, seed_out, float(scale), qvals.cpu())
+                raw_bytes = sparse.numel() * 1   + 4        # int8 + 4-byte scale
+                kind = b'Q'
+
+            else:                # baseline dense fp16
+                cmp_bytes = send_tensor(sock, 0, tensor=delta_send.cpu(), kind=b'D')
+                raw_bytes = delta_send.numel() * delta_send.element_size()
+                kind = b'D'
 
             raw_bytes = delta_send.numel() * delta_send.element_size()
             cmp_bytes = send_tensor(sock, seed_field,

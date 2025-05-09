@@ -22,6 +22,29 @@ def send_tensor(sock: socket.socket,
     print(f"[send] raw {len(raw):7d} → cmp {len(cmp):7d} bytes")
     return len(cmp)
 
+def send_qtensor(sock: socket.socket, seed: int,
+                 scale: float, qvals: torch.Tensor) -> int:
+    """
+    Quantised tensor codec (kind b'Q').
+
+    Payload  = 4-byte little-endian float32 `scale`
+             + int8 values (same shape as original delta, row-major).
+    Receiver reconstructs:  delta = qvals.float() * scale
+    """
+    assert qvals.dtype == torch.int8 and qvals.is_contiguous()
+    raw = struct.pack('<f', scale) + qvals.cpu().numpy().tobytes()
+
+    import zstandard as zstd
+    cmp = zstd.ZstdCompressor(level=3).compress(raw)
+
+    nraw, ncmp = len(raw), len(cmp)
+    header = _HEADER.pack(b'Q', seed, nraw, ncmp)
+    sock.sendall(header + cmp)
+    print(f"[send Q] raw {nraw:7d} → cmp {ncmp:7d} bytes")
+    return ncmp
+
+
+
 def _recvall(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
     while n:
@@ -54,6 +77,11 @@ def recv_tensor(sock: socket.socket,
         # permutation vector – uint32 (stay on CPU; GPU lacks uint32)
         perm = torch.frombuffer(raw, dtype=torch.uint32).clone()
         return kind, seed, perm
+    if kind == b'Q':
+        raw  = zstd.ZstdDecompressor().decompress(cmp)
+        scale = struct.unpack('<f', raw[:4])[0]
+        qvals = torch.frombuffer(raw[4:], dtype=torch.int8).clone().to(device)
+        return kind, seed, (scale, qvals)
 
     # default: float tensor
     tensor = torch.frombuffer(raw, dtype=dtype).clone().to(device)

@@ -55,6 +55,10 @@ def process_stream(conn: socket.socket,
         elif kind == b'S':
             delta = tensor.to(DEVICE, non_blocking=True)
 
+        elif kind == b'Q':                                # quantised sparse delta
+            scale, qvals = tensor        # tensor is (scale ,float) tuple from comms.py
+            delta = (qvals.float() * scale).to(DEVICE)
+
         else:  # unknown packet
             print("[receiver] warning: unknown packet kind", kind)
             continue
