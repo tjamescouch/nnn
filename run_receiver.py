@@ -106,12 +106,12 @@ def main():
                       f"time {time.perf_counter()-epoch_t0:.2f}s")
                 correct = total = seen = 0
                 epoch   += 1
-                epoch_t0 = time.perf_counter()
 
             # ─── build gradient to send back ─────────────────────────
             grad = act.grad.detach().to(DTYPE_SEND)
             seed_g = secrets.randbits(64)
-            mask = bern_mask(grad.shape, SPARSE_Q, seed_g, DEVICE).to(DTYPE_SEND)
+            GRAD_Q = 0.30            # ← try 0.30 first; you can tune later
+            mask = bern_mask(grad.shape, GRAD_Q, seed_g, DEVICE).to(DTYPE_SEND)
             sparse = (grad * mask) / SPARSE_Q
             scale_g = sparse.abs().max().float().clamp_min(1e-8) / 127
             qvals_g = (sparse / scale_g).round().to(torch.int8)

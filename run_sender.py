@@ -85,9 +85,10 @@ def main():
     acts_buf, pending_perm = [], None
     bytes_sent = step = 0
     run_t0 = time.time()
+    epoch_t0 = time.perf_counter()
+
 
     for epoch in range(40):
-        epoch_t0 = time.perf_counter()
         for xb, yb in loader:
             step += 1
             xb = xb.to(DEVICE);  yb = yb.to(DEVICE)
