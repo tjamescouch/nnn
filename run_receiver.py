@@ -60,6 +60,8 @@ def main():
     # ----- accuracy counters -------------------------------------------------
     correct = total = batch_seen = 0
     BATCHES_PER_EPOCH = 50_000 // BATCH    # CIFAR-10 train set size / batch
+    epoch_t0 = time.perf_counter()
+
 
     dl = loaders(BATCH)                 # shuffle=False
 
@@ -114,9 +116,15 @@ def main():
             correct += (logits.argmax(1) == yb).sum().item()
             total   += yb.size(0)
             batch_seen += 1
-            if batch_seen == BATCHES_PER_EPOCH:     # end of one epoch
-                print(f"[receiver] epoch accuracy {correct/total*100:5.2f}%")
+
+            if batch_seen == BATCHES_PER_EPOCH:
+                elapsed = time.perf_counter() - epoch_t0
+                print(f"[receiver] epoch {epoch_idx}  acc {correct/total*100:5.2f}%  "
+                    f"time {elapsed:.2f}s")
+                # reset counters
                 correct = total = batch_seen = 0
+                epoch_idx += 1
+                epoch_t0 = time.perf_counter()
 
             grad = act.grad.detach().to(DTYPE_SEND)     # fp16 grad
 

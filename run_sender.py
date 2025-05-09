@@ -83,6 +83,7 @@ def main():
     acts_buf=[]; perm_applied=False; pending_perm=None
     t0=time.time(); bytes_sent=step=0
     for epoch in range(40):
+        epoch_t0 = time.perf_counter()
         front.train(); layer.train()
         for xb,yb in train_loader:
             step+=1
@@ -135,6 +136,8 @@ def main():
                 layer.permute(pending_perm)
                 pending_perm=None
 
+        print(f"[sender] epoch {epoch} time {(time.perf_counter()-epoch_t0):.2f}s")
+
         # --- quick local accuracy (optional sanity) -------------------
         front.eval(); layer.eval()
         correct=total=0
@@ -145,6 +148,7 @@ def main():
                 correct+=(logits.argmax(1)==yb).sum().item(); total+=yb.size(0)
         print(f"[epoch {epoch}] dummy top-1 {(correct/total)*100:5.2f}%")
         if epoch==1: break                       # stop early; accuracy meaningless
+    
 
     if csv: f.close()
     sock.close()
