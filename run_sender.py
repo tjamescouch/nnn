@@ -1,94 +1,157 @@
 """
-Sender: generates masked inputs, forwards through one sparse layer,
-transmits the delta-activations, and—after a warm-up phase—broadcasts a
-permutation that clusters co-activating neurons.
-
-Steps
------
-1. Collect `WARM_UP` batches of activations locally.
-2. Compute permutation with utils.permutation.spectral_perm().
-3. Send a one-off packet (kind b'P') carrying that permutation.
-4. Apply the permutation to *this* layer so sender/receiver stay aligned.
-5. Keep training / streaming deltas; size prints show the compression gain.
+run_sender.py  –  Train-and-stream demo (Fashion-MNIST)
+=======================================================
+• single 1024-unit sparse layer (see node.py) + ReLU + 10-way head
+• two modes:
+      baseline  – send dense fp16 activation (kind='D')
+      sparse    – send true delta, Bernoulli-masked, scaled by 1/q (kind='S')
+• stops when test accuracy ≥ 60 %  and prints wall-clock + total bytes
 """
+
 from __future__ import annotations
-import argparse, socket, csv, time, pathlib
-import torch
-from .comms import send_tensor
-from .node  import SparseDenseLayer
-from .mask  import prng_mask                                   # still used inside layer
-from .utils.permutation import spectral_perm                   # NEW
+import argparse, secrets, socket, time, csv, pathlib
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+from .node   import SparseDenseLayer
+from .comms  import send_tensor
+from .utils.permutation import spectral_perm
 
-DTYPE   = torch.float16
-DEVICE  = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-BATCH   = 256
-N_UNITS = 1024
-WARM_UP = 256      # number of batches to collect before computing permutation
+# ─────────────────────────────────────  constants
+DTYPE      = torch.float16
+DEVICE     = ("cuda" if torch.cuda.is_available()
+              else "mps" if torch.backends.mps.is_available()
+              else "cpu")
+BATCH      = 256
+N_UNITS    = 1024
+WARM_UP    = 256            # batches before first permutation
+TARGET_ACC = 0.60
 
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────  data
+def get_loaders(batch: int, workers: int = 2):
+    tfm = transforms.Compose([
+        transforms.ToTensor(),                       # [0,1]
+        transforms.Normalize((0.286,), (0.353,)),    # mean/std of Fashion-MNIST
+        transforms.Lambda(lambda x: x.view(-1))      # 28×28 → 784 flat
+    ])
+    train_ds = datasets.FashionMNIST("data", train=True,  download=True, transform=tfm)
+    test_ds  = datasets.FashionMNIST("data", train=False, download=True, transform=tfm)
+    return (DataLoader(train_ds, batch_size=batch, shuffle=True,  num_workers=workers, pin_memory=True),
+            DataLoader(test_ds,  batch_size=batch, shuffle=False, num_workers=workers, pin_memory=True))
 
+# ─────────────────────────────────────  helper
+def bernoulli_mask(shape: tuple[int, ...], p: float, seed: int,
+                   device: torch.device | str) -> torch.Tensor:
+    g = torch.Generator(device=device).manual_seed(seed)
+    return torch.bernoulli(torch.full(shape, p, device=device), generator=g)
+
+# ─────────────────────────────────────  main
 def main() -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--host", required=True)
-    p.add_argument("--port", type=int, default=6006)
-    p.add_argument("--steps", type=int, default=1000)
-    p.add_argument("--keep-p", type=float, default=0.10)
-    p.add_argument("--csv", help="optional log file")
-    args = p.parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", required=True);  ap.add_argument("--port", type=int, default=6006)
+    ap.add_argument("--mode", choices=["baseline", "sparse"], default="baseline")
+    ap.add_argument("--keep-p",   type=float, default=0.10, help="input mask prob p")
+    ap.add_argument("--sparse-q", type=float, default=0.10, help="output keep prob q (sparse mode)")
+    ap.add_argument("--csv");  args = ap.parse_args()
 
-    layer  = SparseDenseLayer(N_UNITS, N_UNITS,
-                              keep_p=args.keep_p,
-                              dtype=DTYPE).to(DEVICE)
-
-    # ---------------------------------------------------------------------
-    # networking
+    # ── network ----------------------------------------------------------------
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.connect((args.host, args.port))
     print(f"[sender] connected to {args.host}:{args.port}")
 
-    # ---------------------------------------------------------------------
-    # optional CSV logging
+    # ── model ------------------------------------------------------------------
+    layer = SparseDenseLayer(784, N_UNITS, keep_p=args.keep_p, dtype=DTYPE).to(DEVICE)
+    head  = nn.Linear(N_UNITS, 10, dtype=DTYPE).to(DEVICE)
+    opt   = torch.optim.Adam(list(layer.parameters()) + list(head.parameters()), lr=1e-3)
+
+    train_loader, test_loader = get_loaders(BATCH)
+    criterion = nn.CrossEntropyLoss()
+
+    # ── logging ----------------------------------------------------------------
+    bytes_sent = 0
     csv_writer = None
     if args.csv:
         pathlib.Path(args.csv).parent.mkdir(parents=True, exist_ok=True)
-        csv_file   = open(args.csv, "w", newline="")
-        csv_writer = csv.writer(csv_file)
+        f = open(args.csv, "w", newline="");  csv_writer = csv.writer(f)
         csv_writer.writerow(["step", "raw_bytes", "cmp_bytes"])
 
-    # ---------------------------------------------------------------------
-    acts_buf: list[torch.Tensor] = []   # for permutation
-    for step in range(1, args.steps + 1):
-        x = torch.randn(BATCH, N_UNITS, device=DEVICE, dtype=DTYPE)
-        delta = layer(x).detach().cpu()                       # [B, N]
+    # ── state for true delta ----------------------------------------------------
+    prev_act: torch.Tensor | None = None
+    acts_buf: list[torch.Tensor]  = []
 
-        # ------------------------------------------------ send delta packet
-        send_tensor(sock, seed=0, tensor=delta)               # kind defaults to b'D'
+    t0 = time.time()
+    step = 0
+    for epoch in range(100):                      # unlikely to need so many
+        layer.train(); head.train()
+        for xb, yb in train_loader:
+            step += 1
+            xb = xb.to(DEVICE, dtype=DTYPE);  yb = yb.to(DEVICE)
 
-        # optional CSV
-        if csv_writer:
-            csv_writer.writerow([step, delta.numel() * delta.element_size(), None])  # cmp filled by receiver
+            # -------- forward --------------------------------------------------
+            act  = layer(xb)
+            logits = head(F.relu(act))
+            loss = criterion(logits, yb)
 
-        # ------------------------------------------------ collect activations
-        if step <= WARM_UP:
-            acts_buf.append(delta)
-            if step == WARM_UP:
-                # ------------ compute & broadcast permutation -------------
-                acts   = torch.cat(acts_buf, dim=0)           # [WARM_UP*B, N]
-                perm   = spectral_perm(acts)                  # LongTensor
-                perm_u32 = perm.to(torch.uint32)
+            # -------- backward -------------------------------------------------
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
 
-                send_tensor(sock, seed=0, tensor=perm_u32, kind=b'P')
-                layer.permute(perm.to(DEVICE))
-                acts_buf.clear()
-                print("[sender] permutation broadcast & applied")
+            # -------- delta to send -------------------------------------------
+            if prev_act is None:
+                delta = act.detach()
+            else:
+                delta = (act - prev_act).detach()
+            prev_act = act.detach()
 
-    # ---------------------------------------------------------------------
-    if csv_writer:
-        csv_file.close()
-    sock.shutdown(socket.SHUT_RDWR)
+            if args.mode == "sparse":
+                seed_out = secrets.randbits(64)
+                mask = bernoulli_mask(delta.shape, args.sparse_q, seed_out, DEVICE)
+                delta_to_send = (delta * mask) / args.sparse_q
+                kind = b'S'; seed_field = seed_out
+            else:                                # baseline
+                delta_to_send = delta
+                kind = b'D'; seed_field = 0
+
+            raw_bytes = delta_to_send.numel() * delta_to_send.element_size()
+            cmp_bytes = send_tensor(sock, seed_field,
+                                     tensor=delta_to_send.cpu(), kind=kind)
+            bytes_sent += cmp_bytes
+
+            if csv_writer:
+                csv_writer.writerow([step, raw_bytes, cmp_bytes])
+
+            # -------- permutation after warm-up --------------------------------
+            if step <= WARM_UP:
+                acts_buf.append(act.detach().cpu())
+                if step == WARM_UP:
+                    perm = spectral_perm(torch.cat(acts_buf, 0))
+                    send_tensor(sock, 0, perm.to(torch.uint32), kind=b'P')
+                    layer.permute(perm.to(DEVICE));  head.weight.data[:] = head.weight.data[:, perm]
+                    acts_buf.clear()
+                    print("[sender] permutation applied")
+
+        # -------- eval ---------------------------------------------------------
+        layer.eval(); head.eval()
+        correct = 0; total = 0
+        with torch.no_grad():
+            for xb, yb in test_loader:
+                xb = xb.to(DEVICE, dtype=DTYPE);  yb = yb.to(DEVICE)
+                logits = head(F.relu(layer(xb)))
+                correct += (logits.argmax(1) == yb).sum().item()
+                total   += yb.size(0)
+        acc = correct / total
+        print(f"[epoch {epoch}] test accuracy {acc*100:5.2f}%")
+
+        if acc >= TARGET_ACC:
+            wall = time.time() - t0
+            print(f"\n>>> reached {TARGET_ACC*100:.0f}% in {wall:.1f} s  "
+                  f"({bytes_sent/1e6:.2f} MB sent)\n")
+            break
+
+    if csv_writer:  f.close()
     sock.close()
-    print("[sender] done")
 
-# ---------------------------------------------------------------------------
+# ───────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     main()
