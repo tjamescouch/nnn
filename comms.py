@@ -1,4 +1,6 @@
-import struct, zlib, socket, torch
+import struct, socket, torch
+import zstandard as zstd
+
 
 # ---------------------------------------------------------------------
 # Packet header: kind | seed | nraw | ncmp  (big-endian)
@@ -14,7 +16,7 @@ def send_tensor(sock: socket.socket,
          b'P'  – permutation vector  (uint32)
     """
     raw = tensor.cpu().numpy().tobytes()
-    cmp = zlib.compress(raw, level)
+    cmp = zstd.ZstdCompressor(level=3).compress(raw)
     header = _HEADER.pack(kind, seed, len(raw), len(cmp))
     sock.sendall(header + cmp)
     print(f"[send] raw {len(raw):7d} → cmp {len(cmp):7d} bytes")
@@ -43,7 +45,7 @@ def recv_tensor(sock: socket.socket,
 
     kind, seed, nraw, ncmp = _HEADER.unpack(header)
     cmp  = _recvall(sock, ncmp)
-    raw  = zlib.decompress(cmp)
+    raw  = zstd.ZstdDecompressor().decompress(cmp)
 
     if len(raw) != nraw:
         raise ValueError("size mismatch")
