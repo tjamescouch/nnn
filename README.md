@@ -1,5 +1,8 @@
 # nnn – seed‑only sparse training demo
 
+> [!WARNING]
+> **Experimental Research Archive — Nothing Is Proven Here.** This repository contains early, exploratory prototypes shared strictly for curiosity and historical context. No mathematical, empirical, or production claims are proven or guaranteed, and the code is not actively maintained.
+
 This mini‑project shows how two machines can train / run a neural network
 layer while exchanging **only** a RNG seed plus the **delta** of activations
 (seed + Δ) instead of full tensors.
